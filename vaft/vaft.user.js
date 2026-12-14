@@ -33,7 +33,7 @@
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
         scope.ReloadPlayerAfterAd = true;// After the ad finishes do a player reload instead of pause/play
         scope.PlayerReloadMinimalRequestsTime = 1500;
-        scope.PlayerReloadMinimalRequestsPlayerIndex = 2;//autoplay
+        scope.PlayerReloadMinimalRequestsPlayerIndex = 0;//embed (Source) instead of autoplay (360p)
         scope.HasTriggeredPlayerReload = false;
         scope.StreamInfos = Object.create(null);
         scope.StreamInfosByUrl = Object.create(null);
@@ -555,10 +555,10 @@
                 startIndex = PlayerReloadMinimalRequestsPlayerIndex;
                 isDoingMinimalRequests = true;
             }
-            for (let playerTypeIndex = startIndex; !backupM3u8 && playerTypeIndex < BackupPlayerTypes.length; playerTypeIndex++) {
-                const playerType = BackupPlayerTypes[playerTypeIndex];
+            async function tryPlayerType(playerType, playerTypeIndex) {
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const isFullyCachedPlayerType = playerType != realPlayerType;
+                let fallbackCandidate = null;
                 for (let i = 0; i < 2; i++) {
                     // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
                     let isFreshM3u8 = false;
@@ -587,20 +587,16 @@
                                 const m3u8Text = await streamM3u8Response.text();
                                 if (m3u8Text) {
                                     if (playerType == FallbackPlayerType) {
-                                        fallbackM3u8 = m3u8Text;
+                                        fallbackCandidate = m3u8Text;
                                     }
-                                    if ((!m3u8Text.includes(AdSignifier) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= BackupPlayerTypes.length - 1)) {
-                                        backupPlayerType = playerType;
-                                        backupM3u8 = m3u8Text;
-                                        break;
+                                    if ((!m3u8Text.includes(AdSignifier) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && !fallbackCandidate && playerTypeIndex >= BackupPlayerTypes.length - 1)) {
+                                        return { playerType, m3u8Text, fallbackCandidate, isClean: !m3u8Text.includes(AdSignifier) };
                                     }
                                     if (isFullyCachedPlayerType) {
                                         break;
                                     }
                                     if (isDoingMinimalRequests) {
-                                        backupPlayerType = playerType;
-                                        backupM3u8 = m3u8Text;
-                                        break;
+                                        return { playerType, m3u8Text, fallbackCandidate, isClean: false };
                                     }
                                 }
                             }
@@ -610,6 +606,49 @@
                     if (isFreshM3u8) {
                         break;
                     }
+                }
+                return { playerType: null, m3u8Text: null, fallbackCandidate, isClean: false };
+            }
+            // Query Source player types (embed, popout) in parallel to avoid buffering/quality drops
+            const sourceBatch = [];
+            const fallbackBatch = [];
+            for (let playerTypeIndex = startIndex; playerTypeIndex < BackupPlayerTypes.length; playerTypeIndex++) {
+                const pt = BackupPlayerTypes[playerTypeIndex];
+                if (pt.startsWith('embed') || pt.startsWith('popout')) {
+                    sourceBatch.push({ pt, playerTypeIndex });
+                } else {
+                    fallbackBatch.push({ pt, playerTypeIndex });
+                }
+            }
+            if (sourceBatch.length > 0) {
+                const sourceResults = await Promise.all(sourceBatch.map((item) => tryPlayerType(item.pt, item.playerTypeIndex)));
+                for (const res of sourceResults) {
+                    if (res.fallbackCandidate && !fallbackM3u8) {
+                        fallbackM3u8 = res.fallbackCandidate;
+                    }
+                    if (res.isClean && res.m3u8Text && !backupM3u8) {
+                        backupPlayerType = res.playerType;
+                        backupM3u8 = res.m3u8Text;
+                    }
+                }
+                if (!backupM3u8) {
+                    for (const res of sourceResults) {
+                        if (res.m3u8Text) {
+                            backupPlayerType = res.playerType;
+                            backupM3u8 = res.m3u8Text;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (let idx = 0; !backupM3u8 && idx < fallbackBatch.length; idx++) {
+                const res = await tryPlayerType(fallbackBatch[idx].pt, fallbackBatch[idx].playerTypeIndex);
+                if (res.fallbackCandidate && !fallbackM3u8) {
+                    fallbackM3u8 = res.fallbackCandidate;
+                }
+                if (res.m3u8Text) {
+                    backupPlayerType = res.playerType;
+                    backupM3u8 = res.m3u8Text;
                 }
             }
             if (!backupM3u8 && fallbackM3u8) {
